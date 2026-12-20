@@ -708,6 +708,9 @@ async function advanceFromNodeKey(
         await endRun(db, run.id, "failed", "send_media_failed");
         return { outcome: "completed" };
       }
+	if (cfg.media_type === "video") {
+  await new Promise<void>((resolve) => setTimeout(resolve, 5000));
+	}
       currentKey = cfg.next_node_key;
       continue;
     }
