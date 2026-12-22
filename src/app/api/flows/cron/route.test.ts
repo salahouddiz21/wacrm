@@ -7,6 +7,7 @@ const h = vi.hoisted(() => ({
   tables: {} as Record<string, Record<string, unknown>[]>,
   rpcCalls: [] as { name: string; args: Record<string, unknown> }[],
   rpcError: null as { message: string } | null,
+  advanceDuePhotoWaits: vi.fn(async () => 0),
 }))
 
 vi.mock('@/lib/flows/admin-client', async () => {
@@ -41,6 +42,8 @@ vi.mock('@/lib/flows/admin-client', async () => {
   }
 })
 
+vi.mock('@/lib/flows/engine', () => ({ advanceDuePhotoWaits: h.advanceDuePhotoWaits }))
+
 import { GET } from './route'
 
 function call() {
@@ -64,6 +67,7 @@ beforeEach(() => {
   process.env.AUTOMATION_CRON_SECRET = 'cron-secret'
   h.rpcCalls = []
   h.rpcError = null
+  h.advanceDuePhotoWaits.mockReset().mockResolvedValue(0)
   h.tables = {
     flows: [
       { id: 'flow-1', fallback_policy: { on_timeout_hours: 24 } },
@@ -78,7 +82,7 @@ describe('GET /api/flows/cron', () => {
   it('asks the database only for runs already past their timeout', async () => {
     h.tables.flow_runs = [...runs(2, 2), ...runs(1, 2, 'flow-2'), ...runs(1, 30)]
     const res = await call()
-    expect(await res.json()).toEqual({ swept: 2 })
+    expect(await res.json()).toEqual({ swept: 2, photoWaitsAdvanced: 0 })
     expect(h.rpcCalls[0]).toMatchObject({
       name: 'list_timed_out_flow_runs',
       args: { p_limit: 500 },
@@ -91,9 +95,16 @@ describe('GET /api/flows/cron', () => {
   it('pages past the first batch instead of stopping at one response', async () => {
     h.tables.flow_runs = runs(1200, 30)
     const res = await call()
-    expect(await res.json()).toEqual({ swept: 1200 })
+    expect(await res.json()).toEqual({ swept: 1200, photoWaitsAdvanced: 0 })
     expect(h.rpcCalls).toHaveLength(3)
     expect(h.tables.flow_runs.every((r) => r.status === 'timed_out')).toBe(true)
+  })
+
+  it('advances due photo collections after the authenticated sweep', async () => {
+    h.advanceDuePhotoWaits.mockResolvedValueOnce(1)
+    const res = await call()
+    expect(await res.json()).toEqual({ swept: 0, photoWaitsAdvanced: 1 })
+    expect(h.advanceDuePhotoWaits).toHaveBeenCalledWith(expect.any(Date))
   })
 
   it('reports a failed scan', async () => {
