@@ -117,6 +117,8 @@ export interface HandoffNodeConfig {
  * v2 will start enforcing.
  */
 export interface CollectInputNodeConfig {
+  /** Default: text. Photos waits for 2 minutes of inactivity after an image. */
+  input_mode?: "text" | "photos";
   /** Prompt text sent to the customer before they reply. */
   prompt_text: string;
   /**
@@ -321,6 +323,8 @@ export type ParsedInbound =
       kind: "text";
       /** The user's typed message body. */
       text: string;
+      /** True only for inbound WhatsApp image messages. */
+      is_photo?: boolean;
       /** Meta's `messages[0].id` — used for idempotency. */
       meta_message_id: string;
     }
@@ -363,6 +367,7 @@ export interface DispatchInboundResult {
     | "fallback_fired"
     | "duplicate_inbound_ignored"
     | "run_error"
+    | "waiting_for_photos"
     | "no_match";
 }
 
