@@ -2,6 +2,7 @@ import { timingSafeEqual } from 'node:crypto'
 import { NextResponse } from 'next/server'
 import { supabaseAdmin } from '@/lib/flows/admin-client'
 import { checkRunTimeout, markRunTimedOut } from '@/lib/flows/timeout'
+import { advanceDuePhotoWaits } from '@/lib/flows/engine'
 
 const TIMEOUT_SWEEP_PAGE_SIZE = 500
 const TIMEOUT_SWEEP_MAX_PAGES = 20
@@ -31,9 +32,8 @@ interface TimedOutRunRow {
  * URLs so one failing doesn't block the other.
  *
  * Hosting: hit on a schedule (Vercel Cron / GitHub Actions / external
- * pinger). A 5-minute interval is more than enough for a 24h timeout
- * default; once per hour would also be acceptable for low-volume
- * tenants.
+ * pinger). Use a 1-minute interval to advance photo collection nodes
+ * shortly after their 2-minute quiet period.
  */
 export async function GET(request: Request) {
   const expected = process.env.AUTOMATION_CRON_SECRET
@@ -82,5 +82,11 @@ export async function GET(request: Request) {
     if (rows.length < TIMEOUT_SWEEP_PAGE_SIZE || sweptThisPage === 0) break
   }
 
-  return NextResponse.json({ swept })
+  try {
+    const photoWaitsAdvanced = await advanceDuePhotoWaits(now)
+    return NextResponse.json({ swept, photoWaitsAdvanced })
+  } catch (error) {
+    console.error('[flows-cron] photo wait processing failed:', error)
+    return NextResponse.json({ error: 'photo wait processing failed', swept }, { status: 500 })
+  }
 }

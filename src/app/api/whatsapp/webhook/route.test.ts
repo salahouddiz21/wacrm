@@ -633,6 +633,21 @@ describe('inbound webhook: inbound media is mirrored (#466)', () => {
     image: { id: '1234567890123456', mime_type: 'image/jpeg', caption: 'hi' },
   }
 
+  it('flags actual WhatsApp photos, not plain text, for the flow engine', async () => {
+    await runWebhook(IMAGE_MESSAGE)
+    expect(h.dispatchInboundToFlows).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.objectContaining({ is_photo: true }) }),
+    )
+    h.dispatchInboundToFlows.mockClear()
+    await runWebhook({
+      id: 'wamid.TEXT_PHOTO', from: IMAGE_MESSAGE.from,
+      timestamp: IMAGE_MESSAGE.timestamp, type: 'text', text: { body: 'photo' },
+    })
+    expect(h.dispatchInboundToFlows).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.objectContaining({ is_photo: false }) }),
+    )
+  })
+
   it('stores a durable bucket URL instead of the expiring proxy path', async () => {
     await runWebhook(IMAGE_MESSAGE)
 

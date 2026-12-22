@@ -43,6 +43,7 @@ import { decideFallback, resolveFallbackPolicy } from "./fallback";
 import { addContactTagAndDispatch } from "@/lib/contacts/tag-events";
 import { removeContactTag } from "@/lib/contacts/tag-write";
 import { checkRunTimeout, markRunTimedOut, type RunTimeoutCheck } from "./timeout";
+import { clearPhotoWait, PHOTO_WAIT_DUE_KEY, readPhotoWait, recordPhoto } from "./photo-wait";
 import {
   type CollectInputNodeConfig,
   type ConditionNodeConfig,
@@ -984,6 +985,91 @@ async function closeActiveRun(
   );
 }
 
+/** A photo and the cron wake-up contend for the same transition sequence. */
+async function writePhotoWaitVars(
+  db: AdminClient,
+  run: FlowRunRow,
+  vars: Record<string, unknown>,
+  now?: Date,
+): Promise<boolean> {
+  if (!run.current_node_key) return false;
+  const { data, error } = await db.from("flow_runs").update({
+    vars,
+    transition_seq: (run.transition_seq ?? 0) + 1,
+    ...(now ? { last_advanced_at: now.toISOString() } : {}),
+  })
+    .eq("id", run.id)
+    .eq("account_id", run.account_id)
+    .eq("status", "active")
+    .eq("current_node_key", run.current_node_key)
+    .eq("transition_seq", run.transition_seq ?? 0)
+    .select("id");
+  if (error) throw new Error(`Photo wait update failed: ${error.message}`);
+  return Array.isArray(data) && data.length === 1;
+}
+
+async function collectPhoto(db: AdminClient, initial: FlowRunRow, nodeKey: string) {
+  let run = initial;
+  // Simultaneously arriving photos retry after a lost compare-and-swap.
+  // If cron or an agent already advanced/closed the run, don't reopen it.
+  for (let attempt = 0; attempt < 8; attempt++) {
+    if (run.current_node_key !== nodeKey || run.status !== "active") return;
+    const now = new Date();
+    if (await writePhotoWaitVars(db, run, recordPhoto(run.vars, nodeKey, now), now)) return;
+    const { data, error } = await db.from("flow_runs").select("*")
+      .eq("id", initial.id).eq("account_id", initial.account_id).maybeSingle();
+    if (error) throw new Error(`Photo wait reload failed: ${error.message}`);
+    if (!data) return;
+    run = data as FlowRunRow;
+  }
+  throw new Error("Photo wait update contention");
+}
+
+/** Called by the authenticated flow cron. No timers within request processes. */
+export async function advanceDuePhotoWaits(now = new Date()): Promise<number> {
+  const db = supabaseAdmin();
+  const { data, error } = await db.from("flow_runs").select("*")
+    .eq("status", "active")
+    .lte(`vars->>${PHOTO_WAIT_DUE_KEY}`, now.toISOString())
+    .order("last_advanced_at", { ascending: true })
+    .limit(100);
+  if (error) throw new Error(`Photo wait scan failed: ${error.message}`);
+  let advanced = 0;
+  for (const run of (data ?? []) as FlowRunRow[]) {
+    const state = readPhotoWait(run.vars, run.current_node_key);
+    if (!state || state.dueAt > now.getTime()) {
+      if (!state) await writePhotoWaitVars(db, run, clearPhotoWait(run.vars));
+      continue;
+    }
+    const [flow, nodes] = await Promise.all([
+      loadFlow(db, run.flow_id),
+      loadAllNodes(db, run.flow_id),
+    ]);
+    const node = run.current_node_key ? nodes.get(run.current_node_key) : undefined;
+    const cfg = node?.config as unknown as CollectInputNodeConfig | undefined;
+    if (!flow || flow.account_id !== run.account_id || flow.status !== "active" ||
+        node?.node_type !== "collect_input" || cfg?.input_mode !== "photos" ||
+        !cfg.var_key || !cfg.next_node_key || !nodes.has(cfg.next_node_key) ||
+        closureForActiveRun({ run, flow, nodeKeys: nodes, now })) {
+      // An edited, disabled or expired flow must not send a delayed message.
+      await writePhotoWaitVars(db, run, clearPhotoWait(run.vars));
+      continue;
+    }
+    const vars = { ...clearPhotoWait(run.vars), [cfg.var_key]: state.count };
+    // If another image reset the timer or another cron claimed this row,
+    // this conditional transition loses, and no confirmation is sent.
+    if (!(await claimReplyTransition(db, run, cfg.next_node_key, { vars }))) continue;
+    run.vars = vars;
+    await logEvent(db, run.id, "node_entered", node.node_key, {
+      captured_key: cfg.var_key,
+      photo_count: state.count,
+    });
+    await advanceFromNodeKey(db, run, cfg.next_node_key, nodes);
+    advanced++;
+  }
+  return advanced;
+}
+
 // ============================================================
 // Public entry point — the webhook calls this on every inbound.
 // ============================================================
@@ -1090,6 +1176,15 @@ async function handleReplyForActiveRun(
   });
 
   const currentNode = nodes.get(run.current_node_key!)!;
+
+  if (currentNode.node_type === "collect_input" && currentNode.config.input_mode === "photos") {
+    // Text, stickers, videos and button taps never start/reset the timer or
+    // trigger fallback while this node is waiting for the customer's photos.
+    if (message.kind === "text" && message.is_photo) {
+      await collectPhoto(db, run, currentNode.node_key);
+    }
+    return { consumed: true, flow_run_id: run.id, outcome: "waiting_for_photos" };
+  }
 
   // Two ways a reply can advance:
   //   1. Interactive button/list tap on a send_buttons/send_list node.

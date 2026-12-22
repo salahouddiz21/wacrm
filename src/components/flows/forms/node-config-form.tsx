@@ -134,6 +134,31 @@ export function NodeConfigForm({
     case "collect_input":
       return (
         <>
+          <div>
+            <label className="mb-1 block text-xs text-muted-foreground">
+              Response type
+            </label>
+            <Select
+              value={cfg.input_mode === "photos" ? "photos" : "text"}
+              onValueChange={(v) => onUpdateConfig({
+                input_mode: v,
+                ...(v === "photos" && !cfg.var_key ? { var_key: "photos_received" } : {}),
+              })}
+            >
+              <SelectTrigger className="bg-muted">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="text">Text</SelectItem>
+                <SelectItem value="photos">Photos — wait 2 min after last photo</SelectItem>
+              </SelectContent>
+            </Select>
+            {cfg.input_mode === "photos" && (
+              <p className="mt-1 text-xs text-muted-foreground">
+                Only images count. Each new image resets the timer. The variable stores the photo count.
+              </p>
+            )}
+          </div>
           <TextRow
             label={t("promptToCustomer")}
             value={(cfg as { prompt_text?: string }).prompt_text ?? ""}

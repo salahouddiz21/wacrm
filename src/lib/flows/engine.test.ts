@@ -47,6 +47,7 @@ vi.mock("./admin-client", () => {
       is: () => b,
       in: () => b,
       filter: () => b,
+      lte: () => b,
       order: () => b,
       limit: () => b,
       update: (row: Record<string, unknown>) => {
@@ -87,6 +88,7 @@ vi.mock("./meta-send", () => ({
 
 import {
   dispatchInboundToFlows,
+  advanceDuePhotoWaits,
   matchReplyId,
   matchesKeywordTrigger,
   isAutoAdvancing,
@@ -99,6 +101,8 @@ import type {
   engineSendInteractiveList,
 } from "./meta-send";
 import type { ParsedInbound } from "./types";
+import { engineSendText } from "./meta-send";
+import { recordPhoto, readPhotoWait } from "./photo-wait";
 
 describe("matchReplyId", () => {
   it("returns null for nodes without options", () => {
@@ -624,5 +628,60 @@ describe("send_buttons / send_list interpolate {{vars.*}} (#553)", () => {
         }),
       }),
     );
+  });
+});
+
+describe("photo collection", () => {
+  const photoNode = {
+    id: "n-photo", flow_id: "flow-1", node_key: "photos",
+    node_type: "collect_input",
+    config: {
+      input_mode: "photos", prompt_text: "Send your photos",
+      var_key: "photos_received", next_node_key: "ack",
+    },
+  };
+  const ack = {
+    id: "n-ack", flow_id: "flow-1", node_key: "ack",
+    node_type: "send_message", config: { text: "Photos received", next_node_key: "done" },
+  };
+  beforeEach(() => {
+    h.state.activeRuns = [{ ...RUN, current_node_key: "photos", vars: {},
+      last_advanced_at: new Date().toISOString() }];
+    h.state.flows = [FLOW];
+    h.state.nodes = [photoNode, ack,
+      { id: "n9", flow_id: "flow-1", node_key: "done", node_type: "end", config: {} }];
+    h.state.events = [];
+    h.state.updates = [];
+    vi.mocked(engineSendText).mockClear();
+  });
+
+  it("does not advance, reprompt, or set a timer on a text reply", async () => {
+    const result = await dispatch(text("I'll send photos later"));
+    expect(result).toMatchObject({ consumed: true, outcome: "waiting_for_photos" });
+    expect(h.state.updates).toEqual([]);
+    expect(engineSendText).not.toHaveBeenCalled();
+  });
+
+  it("records a photo even with no caption and does not acknowledge immediately", async () => {
+    await dispatch({ kind: "text", text: "", is_photo: true, meta_message_id: "image-1" });
+    const update = h.state.updates.find((u) => u.table === "flow_runs");
+    expect(update?.row.transition_seq).toBe(1);
+    expect(readPhotoWait(update?.row.vars as Record<string, unknown>, "photos")?.count).toBe(1);
+    expect(engineSendText).not.toHaveBeenCalled();
+  });
+
+  it("waits for the latest photo deadline, then advances once", async () => {
+    const first = new Date();
+    const second = new Date(first.getTime() + 90_000);
+    h.state.activeRuns[0].vars = recordPhoto(recordPhoto({}, "photos", first), "photos", second);
+    expect(await advanceDuePhotoWaits(new Date(first.getTime() + 120_000))).toBe(0);
+    expect(engineSendText).not.toHaveBeenCalled();
+    const due = new Date(second.getTime() + 120_000);
+    expect(await advanceDuePhotoWaits(due)).toBe(1);
+    expect(engineSendText).toHaveBeenCalledTimes(1);
+    expect(engineSendText).toHaveBeenCalledWith(expect.objectContaining({ text: "Photos received" }));
+    expect(h.state.activeRuns[0].vars).toEqual({ photos_received: 2 });
+    expect(await advanceDuePhotoWaits(due)).toBe(0);
+    expect(engineSendText).toHaveBeenCalledTimes(1);
   });
 });
