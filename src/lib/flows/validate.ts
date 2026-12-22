@@ -26,6 +26,7 @@
 import { INTERACTIVE_LIMITS } from "@/lib/whatsapp/meta-api";
 import { getT } from "@/lib/i18n/translate";
 import { AUTO_ADVANCING_NODE_TYPES, MAX_AUTO_ADVANCING_CHAIN } from "./types";
+import { PHOTO_WAIT_PREFIX } from "./photo-wait";
 
 const t = getT("Validation.flows");
 
@@ -675,7 +676,7 @@ function validateNode(
           field: "var_key",
           message: t("collectNeedsVarKey"),
         });
-      } else if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(cfg.var_key)) {
+      } else if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(cfg.var_key) || cfg.var_key.startsWith(PHOTO_WAIT_PREFIX)) {
         issues.push({
           severity: "error",
           scope: "node",
