@@ -349,12 +349,35 @@ async function isDuplicateInbound(
   return (count ?? 0) > 0;
 }
 
+async function hasPreviousFlowRun(
+  db: AdminClient,
+  accountId: string,
+  contactId: string,
+  flowId: string,
+): Promise<boolean> {
+  const { data, error } = await db
+    .from("flow_runs")
+    .select("id")
+    .eq("account_id", accountId)
+    .eq("contact_id", contactId)
+    .eq("flow_id", flowId)
+    .limit(1);
+  if (error) {
+    // Fail closed for this opt-in rule: an unavailable history lookup
+    // must not cause the entire welcome sequence to be sent again.
+    console.error("[flows] previous run lookup error:", error.message);
+    return true;
+  }
+  return (data?.length ?? 0) > 0;
+}
+
 async function findEntryFlow(
   db: AdminClient,
   accountId: string,
+  contactId: string,
   message: ParsedInbound,
   isFirstInbound: boolean,
-): Promise<FlowRow | null> {
+): Promise<{ flow: FlowRow | null; repeatBlocked: boolean }> {
   // A tap used to be rejected outright here, on the reasoning that
   // interactive replies are responses to existing prompts. That holds
   // only while a prompt is outstanding — and this function runs solely
@@ -374,14 +397,22 @@ async function findEntryFlow(
     .eq("account_id", accountId)
     .eq("status", "active")
     .order("created_at", { ascending: true });
-  if (error || !flows) return null;
+  if (error || !flows) return { flow: null, repeatBlocked: false };
 
+  let repeatBlocked = false;
   const typed = flows as FlowRow[];
   for (const flow of typed) {
     if (flow.trigger_type === "keyword") {
       const cfg = flow.trigger_config as KeywordTriggerConfig;
       if (candidates.some((text) => matchesKeywordTrigger(text, cfg))) {
-        return flow;
+        if (
+          cfg.once_per_contact === true &&
+          await hasPreviousFlowRun(db, accountId, contactId, flow.id)
+        ) {
+          repeatBlocked = true;
+          continue;
+        }
+        return { flow, repeatBlocked };
       }
     } else if (flow.trigger_type === "first_inbound_message" && isFirstInbound) {
       // Also reachable by a tap now: a broadcast template with a
@@ -390,11 +421,11 @@ async function findEntryFlow(
       // treated a tap that way (the webhook pushes
       // `first_inbound_message` regardless of envelope) — flows were
       // the inconsistent half.
-      return flow;
+      return { flow, repeatBlocked };
     }
     // 'manual' triggers do not auto-start from inbound messages.
   }
-  return null;
+  return { flow: null, repeatBlocked };
 }
 
 // ============================================================
@@ -1131,13 +1162,19 @@ export async function dispatchInboundToFlows(
     }
 
     // No active run → look for a flow whose entry trigger matches.
-    const flow = await findEntryFlow(
+    const { flow, repeatBlocked } = await findEntryFlow(
       db,
       input.accountId,
+      input.contactId,
       input.message,
       input.isFirstInboundMessage,
     );
     if (!flow || !flow.entry_node_id) {
+      // The webhook has already stored the inbound message. Keep it
+      // available to agents, without falling through to another bot.
+      if (repeatBlocked) {
+        return { consumed: true, outcome: "repeat_entry_ignored" };
+      }
       return { consumed: false, outcome: "no_match" };
     }
     const nodes = await loadAllNodes(db, flow.id);

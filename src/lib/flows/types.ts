@@ -209,6 +209,9 @@ export interface KeywordTriggerConfig {
   keywords: string[];
   match_type?: "exact" | "contains";
   case_sensitive?: boolean;
+  /** Opt in to suppress keyword-driven reentry after any previous run
+   * for this account, contact and flow. Existing flows default to false. */
+  once_per_contact?: boolean;
 }
 
 // No knobs in v1 — the trigger has a single semantic. Kept as a type
@@ -352,8 +355,9 @@ export interface DispatchInboundInput {
 export interface DispatchInboundResult {
   /**
    * True iff the runner handled the message — it either advanced an
-   * existing run or started a new one matching a flow trigger.
-   * Webhook uses this to decide whether to also fire automations.
+   * existing run, started a new one matching a flow trigger, or
+   * deliberately suppressed a repeat entry. Webhook uses this to
+   * decide whether to also fire automations.
    */
   consumed: boolean;
   /** For diagnostics / logging — null when not consumed. */
@@ -366,6 +370,7 @@ export interface DispatchInboundResult {
     | "handed_off"
     | "fallback_fired"
     | "duplicate_inbound_ignored"
+    | "repeat_entry_ignored"
     | "run_error"
     | "waiting_for_photos"
     | "no_match";
