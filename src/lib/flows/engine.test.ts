@@ -13,6 +13,9 @@ const h = vi.hoisted(() => ({
   state: {
     /** Rows loadActiveRunForContact sees. */
     activeRuns: [] as Record<string, unknown>[],
+    priorRuns: [] as Record<string, unknown>[],
+    startedRuns: [] as Record<string, unknown>[],
+    historyError: false,
     flows: [] as unknown[],
     nodes: [] as unknown[],
     /** flow_run_events INSERTs (what logEvent wrote). */
@@ -41,9 +44,18 @@ vi.mock("./admin-client", () => {
   }
 
   function builder(table: string) {
+    let selected = "";
+    let inserted: Record<string, unknown> | undefined;
+    const filters: Record<string, unknown> = {};
     const b: Record<string, unknown> = {
-      select: () => b,
-      eq: () => b,
+      select: (columns: string) => {
+        selected = columns;
+        return b;
+      },
+      eq: (column: string, value: unknown) => {
+        filters[column] = value;
+        return b;
+      },
       is: () => b,
       in: () => b,
       filter: () => b,
@@ -56,17 +68,33 @@ vi.mock("./admin-client", () => {
       },
       insert: (row: Record<string, unknown>) => {
         if (table === "flow_run_events") h.state.events.push(row);
+        if (table === "flow_runs") {
+          inserted = { ...RUN, ...row, id: "new-run", vars: {} };
+          h.state.startedRuns.push(inserted);
+        }
         return b;
       },
-      maybeSingle: async () => ({ data: rows(table)[0] ?? null, error: null }),
+      maybeSingle: async () => ({ data: inserted ?? rows(table)[0] ?? null, error: null }),
       single: async () => ({ data: rows(table)[0] ?? null, error: null }),
       then: (
         resolve: (r: {
           data: unknown[];
-          error: null;
+          error: { message: string } | null;
           count: number;
         }) => unknown,
-      ) => resolve({ data: rows(table), error: null, count: 0 }),
+      ) => {
+        if (table === "flow_runs" && selected === "id" && "flow_id" in filters) {
+          const matches = h.state.priorRuns.filter((row) =>
+            Object.entries(filters).every(([key, value]) => row[key] === value),
+          );
+          return resolve({
+            data: matches,
+            error: h.state.historyError ? { message: "history unavailable" } : null,
+            count: matches.length,
+          });
+        }
+        return resolve({ data: rows(table), error: null, count: 0 });
+      },
     };
     return b;
   }
@@ -683,5 +711,109 @@ describe("photo collection", () => {
     expect(h.state.activeRuns[0].vars).toEqual({ photos_received: 2 });
     expect(await advanceDuePhotoWaits(due)).toBe(0);
     expect(engineSendText).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("once per contact keyword entry", () => {
+  const guardedFlow = {
+    ...FLOW,
+    trigger_type: "keyword",
+    trigger_config: { keywords: ["199dh", "270dh"], once_per_contact: true },
+    entry_node_id: "welcome",
+  };
+  const welcome = {
+    id: "n-welcome", flow_id: "flow-1", node_key: "welcome",
+    node_type: "send_message",
+    config: { text: "Welcome", next_node_key: "done" },
+  };
+  const priorRun = { ...RUN, status: "completed" };
+  beforeEach(() => {
+    h.state.activeRuns = [];
+    h.state.priorRuns = [];
+    h.state.startedRuns = [];
+    h.state.historyError = false;
+    h.state.flows = [guardedFlow];
+    h.state.nodes = [welcome,
+      { id: "n9", flow_id: "flow-1", node_key: "done", node_type: "end", config: {} }];
+    h.state.events = [];
+    h.state.updates = [];
+    vi.mocked(engineSendText).mockClear();
+  });
+
+  it("starts normally for a new contact, then blocks a different ad keyword", async () => {
+    expect(await dispatch(text("199dh"))).toMatchObject({
+      consumed: true, outcome: "completed",
+    });
+    expect(engineSendText).toHaveBeenCalledTimes(1);
+    expect(h.state.startedRuns).toHaveLength(1);
+    h.state.priorRuns = h.state.startedRuns.map((run) => ({ ...run, status: "completed" }));
+
+    expect(await dispatch(text("270dh"))).toEqual({
+      consumed: true, outcome: "repeat_entry_ignored",
+    });
+    expect(engineSendText).toHaveBeenCalledTimes(1);
+    expect(h.state.startedRuns).toHaveLength(1);
+  });
+
+  it("blocks a previous run even when it ended in handoff or timeout", async () => {
+    for (const status of ["handed_off", "timed_out", "failed"]) {
+      h.state.priorRuns = [{ ...priorRun, status }];
+      expect(await dispatch(text("199dh"))).toEqual({
+        consumed: true, outcome: "repeat_entry_ignored",
+      });
+    }
+    expect(engineSendText).not.toHaveBeenCalled();
+    expect(h.state.startedRuns).toHaveLength(0);
+  });
+
+  it("does not block runs belonging to a different contact, account or flow", async () => {
+    h.state.priorRuns = [
+      { ...priorRun, contact_id: "ct-2" },
+      { ...priorRun, account_id: "acct-2" },
+      { ...priorRun, flow_id: "flow-2" },
+    ];
+    expect(await dispatch(text("199dh"))).toMatchObject({ consumed: true, outcome: "completed" });
+    expect(engineSendText).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the old behavior unchanged when once per contact is off", async () => {
+    h.state.flows = [{
+      ...guardedFlow,
+      trigger_config: { keywords: ["199dh"] },
+    }];
+    h.state.priorRuns = [priorRun];
+    expect(await dispatch(text("199dh"))).toMatchObject({ consumed: true, outcome: "completed" });
+    expect(engineSendText).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not replay the flow if the history query fails", async () => {
+    h.state.historyError = true;
+    expect(await dispatch(text("199dh"))).toEqual({
+      consumed: true, outcome: "repeat_entry_ignored",
+    });
+    expect(engineSendText).not.toHaveBeenCalled();
+  });
+
+  it("keeps a live photo collection run in place when an ad keyword arrives", async () => {
+    h.state.activeRuns = [{ ...RUN, current_node_key: "photos" }];
+    h.state.priorRuns = [priorRun];
+    h.state.nodes.push({
+      id: "n-photo", flow_id: "flow-1", node_key: "photos",
+      node_type: "collect_input",
+      config: { input_mode: "photos", prompt_text: "Send your photos",
+        var_key: "photos_received", next_node_key: "done" },
+    });
+    expect(await dispatch(text("270dh"))).toMatchObject({
+      consumed: true, outcome: "waiting_for_photos",
+    });
+    expect(engineSendText).not.toHaveBeenCalled();
+    expect(h.state.startedRuns).toHaveLength(0);
+  });
+
+  it("leaves messages without a matching keyword alone", async () => {
+    h.state.priorRuns = [priorRun];
+    expect(await dispatch(text("hello"))).toEqual({
+      consumed: false, outcome: "no_match",
+    });
   });
 });
