@@ -12,11 +12,18 @@ const h = vi.hoisted(() => ({
     // Result the message upsert's .select() resolves to. A genuine insert
     // returns the row; a replayed delivery conflicts and returns [].
     messageUpsertResult: [{ id: 'msg-1' }] as { id: string }[],
+    recoveryRecord: null as Record<string, unknown> | null,
+    recoveryCalls: [] as { patch: Record<string, unknown>; filters: [string, unknown][] }[],
+    latestMessageId: null as string | null,
+    previewUpdates: [] as { patch: Record<string, unknown>; filters: [string, unknown][] }[],
     firstInboundUnclaimed: true,
     firstInboundClaims: 0,
     /** Row `lookupInternalIdByMetaId` resolves for a `context.id`. */
     replyContextParent: null as { id: string } | null,
-    conversation: { id: 'conv-1', unread_count: 0, account_id: 'acc-1' },
+    conversation: {
+      id: 'conv-1', unread_count: 0, account_id: 'acc-1',
+    } as { id: string; unread_count: number; account_id: string;
+      last_message_text?: string; last_message_at?: string },
     upsertCalls: [] as { row: Record<string, unknown>; options: unknown }[],
     rpcCalls: [] as { name: string; args: Record<string, unknown> }[],
     afterCallbacks: [] as (() => Promise<void> | void)[],
@@ -108,8 +115,8 @@ vi.mock('@supabase/supabase-js', () => ({
                 }),
               }),
             }),
-            update: () => ({
-              eq: () => ({
+            update: (patch: Record<string, unknown>) => ({
+              eq: (idKey: string, idValue: unknown) => ({
                 is: () => ({
                   select: () => {
                     h.state.firstInboundClaims++
@@ -119,6 +126,15 @@ vi.mock('@supabase/supabase-js', () => ({
                       data: won ? [{ id: 'conv-1' }] : [],
                       error: null,
                     })
+                  },
+                }),
+                eq: (textKey: string, textValue: unknown) => ({
+                  eq: (timeKey: string, timeValue: unknown) => {
+                    h.state.previewUpdates.push({
+                      patch,
+                      filters: [[idKey, idValue], [textKey, textValue], [timeKey, timeValue]],
+                    })
+                    return Promise.resolve({ error: null })
                   },
                 }),
               }),
@@ -206,7 +222,7 @@ vi.mock('@supabase/supabase-js', () => ({
           }
         case 'messages':
           return {
-            // lookupInternalIdByMetaId: select('id').eq().eq().maybeSingle()
+            // Resolve a quoted message or find the newest conversation message.
             select: () => ({
               eq: () => ({
                 eq: () => ({
@@ -216,8 +232,37 @@ vi.mock('@supabase/supabase-js', () => ({
                       error: null,
                     }),
                 }),
+                order: () => ({
+                  order: () => ({
+                    limit: () => Promise.resolve({
+                      data: h.state.latestMessageId ? [{ id: h.state.latestMessageId }] : [],
+                      error: null,
+                    }),
+                  }),
+                }),
               }),
             }),
+            update: (patch: Record<string, unknown>) => {
+              const filters: [string, unknown][] = []
+              const q = {
+                eq: (column: string, value: unknown) => {
+                  filters.push([column, value])
+                  return q
+                },
+                select: () => {
+                  h.state.recoveryCalls.push({ patch, filters })
+                  const record = h.state.recoveryRecord
+                  if (record && filters.every(([key, value]) => record[key] === value)) {
+                    // Simulate the atomic update: only the first claimant
+                    // can find error_code=131060, subsequent retries cannot.
+                    Object.assign(record, patch)
+                    return Promise.resolve({ data: [{ id: record.id }], error: null })
+                  }
+                  return Promise.resolve({ data: [], error: null })
+                },
+              }
+              return q
+            },
             // Idempotent insert: upsert(...).select('id')
             upsert: (row: Record<string, unknown>, options: unknown) => {
               h.state.upsertCalls.push({ row, options })
@@ -385,6 +430,10 @@ async function runStatusWebhook(status: Record<string, unknown>) {
 beforeEach(() => {
   vi.clearAllMocks()
   h.state.messageUpsertResult = [{ id: 'msg-1' }]
+  h.state.recoveryRecord = null
+  h.state.recoveryCalls = []
+  h.state.latestMessageId = null
+  h.state.previewUpdates = []
   h.state.firstInboundUnclaimed = true
   h.state.firstInboundClaims = 0
   h.state.replyContextParent = null
@@ -621,6 +670,111 @@ describe('inbound webhook: unsupported messages keep Meta’s reason', () => {
       error_title: null,
       error_details: null,
     })
+  })
+})
+
+describe('inbound webhook: Coexistence unavailable text recovery (131060)', () => {
+  const missing = {
+    id: 'wamid.RECOVER', from: '15551230000',
+    timestamp: '1700000000', type: 'unsupported',
+    errors: [{ code: 131060, title: 'This message is unavailable.' }],
+  }
+  const readable = {
+    id: missing.id, from: missing.from, timestamp: '1700000001',
+    type: 'text', text: { body: '199dh' },
+  }
+
+  it('stores the notice but defers all reply automation until readable text arrives', async () => {
+    await runWebhook(missing)
+    expect(h.state.upsertCalls[0].row).toMatchObject({
+      error_code: 131060, message_id: missing.id, sender_type: 'customer',
+    })
+    expect(h.state.rpcCalls).toHaveLength(1)
+    expect(h.state.firstInboundClaims).toBe(0)
+    expect(h.dispatchInboundToFlows).not.toHaveBeenCalled()
+    expect(h.resumeAwaitingReply).not.toHaveBeenCalled()
+    expect(h.runAutomationsForTrigger).not.toHaveBeenCalled()
+    expect(h.dispatchInboundToAiReply).not.toHaveBeenCalled()
+    expect(h.dispatchWebhookEvent).not.toHaveBeenCalled()
+  })
+
+  it('upgrades the same stored message and dispatches exactly once without another unread bump', async () => {
+    await runWebhook(missing)
+    h.state.recoveryRecord = {
+      id: 'msg-1', ...h.state.upsertCalls[0].row,
+    }
+    h.state.messageUpsertResult = []
+    h.state.afterCallbacks = []
+    h.state.conversation.last_message_text =
+      '[Unsupported message type: unsupported — This message is unavailable.]'
+    h.state.conversation.last_message_at = '2023-11-14T22:13:20.000Z'
+    h.state.latestMessageId = 'msg-1'
+
+    await runWebhook(readable)
+    expect(h.state.recoveryCalls).toHaveLength(1)
+    expect(h.state.recoveryCalls[0]).toMatchObject({
+      filters: [
+        ['conversation_id', 'conv-1'], ['message_id', missing.id],
+        ['sender_type', 'customer'], ['error_code', 131060],
+      ],
+      patch: { content_type: 'text', content_text: '199dh',
+        error_code: null, error_title: null, error_details: null },
+    })
+    expect(h.state.recoveryRecord).toMatchObject({
+      id: 'msg-1', message_id: missing.id, created_at: '2023-11-14T22:13:20.000Z',
+      content_text: '199dh', error_code: null,
+    })
+    expect(h.state.rpcCalls).toHaveLength(1)
+    expect(h.state.previewUpdates).toEqual([{
+      patch: { last_message_text: '199dh' },
+      filters: [
+        ['id', 'conv-1'],
+        ['last_message_text', h.state.conversation.last_message_text],
+        ['last_message_at', h.state.conversation.last_message_at],
+      ],
+    }])
+    expect(h.dispatchInboundToFlows).toHaveBeenCalledTimes(1)
+    expect(h.dispatchInboundToFlows).toHaveBeenCalledWith(expect.objectContaining({
+      message: expect.objectContaining({ kind: 'text', text: '199dh', meta_message_id: missing.id }),
+      isFirstInboundMessage: true,
+    }))
+    expect(h.dispatchWebhookEvent).toHaveBeenCalledTimes(1)
+
+    h.state.afterCallbacks = []
+    await runWebhook(readable)
+    expect(h.dispatchInboundToFlows).toHaveBeenCalledTimes(1)
+    expect(h.dispatchWebhookEvent).toHaveBeenCalledTimes(1)
+    expect(h.state.rpcCalls).toHaveLength(1)
+  })
+
+  it('never replaces ordinary text or a different unsupported error', async () => {
+    h.state.messageUpsertResult = []
+    for (const errorCode of [null, 131051]) {
+      h.state.recoveryRecord = {
+        id: 'msg-1', conversation_id: 'conv-1', message_id: missing.id,
+        sender_type: 'customer', error_code: errorCode,
+        content_text: 'unchanged',
+      }
+      h.state.afterCallbacks = []
+      await runWebhook(readable)
+      expect(h.state.recoveryRecord.content_text).toBe('unchanged')
+    }
+    expect(h.dispatchInboundToFlows).not.toHaveBeenCalled()
+    expect(h.state.rpcCalls).toHaveLength(0)
+  })
+
+  it('does not overwrite a newer conversation preview during recovery', async () => {
+    h.state.messageUpsertResult = []
+    h.state.recoveryRecord = {
+      id: 'msg-1', conversation_id: 'conv-1', message_id: missing.id,
+      sender_type: 'customer', error_code: 131060,
+    }
+    h.state.conversation.last_message_text = '[Unsupported message type: unsupported]'
+    h.state.conversation.last_message_at = '2023-11-14T22:13:22.000Z'
+    h.state.latestMessageId = 'msg-newer'
+    await runWebhook(readable)
+    expect(h.state.previewUpdates).toHaveLength(0)
+    expect(h.dispatchInboundToFlows).toHaveBeenCalledTimes(1)
   })
 })
 
