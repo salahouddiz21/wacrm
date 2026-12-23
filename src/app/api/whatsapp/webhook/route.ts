@@ -736,15 +736,19 @@ async function processMessage(
         : 'text'        // reaction, unknown → text fallback
 
   const receivedAt = new Date(parseInt(message.timestamp) * 1000).toISOString()
+  // Coexistence can deliver an unavailable placeholder before the actual
+  // message. It is visible in Inbox, but contains no customer answer.
+  const isUnavailable = message.type === 'unsupported' && errorCode === 131060
 
   // Idempotent insert. Meta retries webhook deliveries (a slow ack, a
   // transient 5xx), and each retry replays the exact same message.id. The
   // unique index on (conversation_id, message_id) added in migration 037
   // makes a replay conflict; `ignoreDuplicates` turns that into an ON
   // CONFLICT DO NOTHING, and the `.select()` then returns the inserted row
-  // ONLY on a genuine first insert — an empty result means this delivery
-  // was a replay. This is the single idempotency boundary that must sit
-  // BEFORE the unread bump and all downstream fan-out below (issue #367).
+  // ONLY on a genuine first insert. A conflict normally means a replay;
+  // the sole exception below is a readable text replacing a 131060
+  // placeholder. Both insert and the conditional recovery are atomic
+  // so ordinary retries must never repeat the downstream fan-out.
   const { data: insertedRows, error: msgError } = await supabaseAdmin()
     .from('messages')
     .upsert(
@@ -785,53 +789,107 @@ async function processMessage(
     return
   }
 
-  // Replayed delivery: the message already exists, so acknowledge it as a
-  // no-op. Returning here is what keeps a retry from double-bumping unread,
-  // re-advancing flows, re-firing automations, re-invoking AI handling, and
-  // re-dispatching public webhooks (issue #367).
+  // Meta can retry a temporarily unavailable message with real text
+  // and the same message ID. Do not discard that text as a duplicate.
+  // Only upgrade an inbound 131060 row belonging to this conversation.
+  // Clearing error_code in the same conditional UPDATE makes concurrent
+  // recovered deliveries mutually exclusive and preserves the original
+  // row ID, timestamp, read status and unread count.
+  let recoveredMessageId: string | null = null
   if (!insertedRows || insertedRows.length === 0) {
-    console.info(
-      '[webhook] duplicate inbound message ignored (idempotent replay):',
-      message.id
-    )
-    return
+    if (message.type === 'text' && contentText?.trim()) {
+      const { data: recoveredRows, error: recoveryError } = await supabaseAdmin()
+        .from('messages')
+        .update({
+          content_type: 'text',
+          content_text: contentText,
+          reply_to_message_id: replyToInternalId,
+          error_code: null,
+          error_title: null,
+          error_details: null,
+        })
+        .eq('conversation_id', conversation.id)
+        .eq('message_id', message.id)
+        .eq('sender_type', 'customer')
+        .eq('error_code', 131060)
+        .select('id')
+
+      if (recoveryError) {
+        console.error('[webhook] unavailable inbound recovery failed:', recoveryError.message)
+        return
+      }
+      recoveredMessageId = recoveredRows?.[0]?.id ?? null
+    }
+
+    if (!recoveredMessageId) {
+      console.info(
+        '[webhook] duplicate inbound message ignored (idempotent replay):',
+        message.id
+      )
+      return
+    }
+    console.info('[webhook] recovered unavailable inbound text:', message.id)
   }
 
-  const isFirstInboundMessage = await claimFirstInboundMessage(
+  // A 131060 delivery contains no usable reply. Defer the first-inbound
+  // automation claim until the first readable delivery; otherwise a
+  // placeholder would use it up before the customer can be answered.
+  const isFirstInboundMessage = !isUnavailable && await claimFirstInboundMessage(
     supabaseAdmin(),
     conversation,
     receivedAt
   )
 
-  // Update conversation. The unread bump is done DB-side (migration 037's
-  // bump_conversation_on_inbound) rather than as a read-modify-write of the
-  // snapshot loaded above: two inbound messages for the same conversation
-  // can process concurrently, and computing `snapshot + 1` in the app let
-  // both reads see the same value and write the same increment, losing one
-  // (issue #369). The RPC increments in a single UPDATE and refreshes the
-  // last-message summary in the same statement.
-  const { error: convError } = await supabaseAdmin().rpc(
-    'bump_conversation_on_inbound',
-    {
-      p_conversation_id: conversation.id,
-      p_last_message_text: contentText || `[${message.type}]`,
+  if (!recoveredMessageId) {
+    // Only count newly inserted rows, never the replacement delivery.
+    // The RPC atomically bumps unread_count and refreshes the summary.
+    const { error: convError } = await supabaseAdmin().rpc(
+      'bump_conversation_on_inbound',
+      {
+        p_conversation_id: conversation.id,
+        p_last_message_text: contentText || `[${message.type}]`,
+      }
+    )
+    if (convError) {
+      console.error('Error updating conversation:', convError)
     }
-  )
 
-  if (convError) {
-    console.error('Error updating conversation:', convError)
+    await reopenClosedConversation(supabaseAdmin(), conversation)
+    await flagBroadcastReplyIfAny(accountId, contactRecord.id)
+  } else if (
+    typeof conversation.last_message_text === 'string' &&
+    conversation.last_message_text.startsWith('[Unsupported message type: unsupported') &&
+    conversation.last_message_at
+  ) {
+    // Refresh the preview only if the replaced row is still the latest
+    // message. Compare the conversation snapshot as well, so a newer
+    // inbound/outbound message cannot have its summary overwritten.
+    const db = supabaseAdmin()
+    const { data: latest } = await db
+      .from('messages')
+      .select('id')
+      .eq('conversation_id', conversation.id)
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
+      .limit(1)
+    if (latest?.[0]?.id === recoveredMessageId) {
+      const { error: previewError } = await db
+        .from('conversations')
+        .update({ last_message_text: contentText })
+        .eq('id', conversation.id)
+        .eq('last_message_text', conversation.last_message_text)
+        .eq('last_message_at', conversation.last_message_at)
+      if (previewError) {
+        console.error('[webhook] unavailable inbound preview update failed:', previewError.message)
+      }
+    }
   }
 
-  // A customer writing again re-opens the thread (issue #409). Kept as a
-  // separate conditional statement rather than a `status` field on the
-  // update above so the write can be gated on the row's CURRENT status in
-  // SQL — see the helper for why that matters.
-  await reopenClosedConversation(supabaseAdmin(), conversation)
-
-  // If this contact was a recent broadcast recipient, flag the reply
-  // so the broadcast's `replied_count` advances (via the aggregate
-  // trigger installed in migration 003).
-  await flagBroadcastReplyIfAny(accountId, contactRecord.id)
+  // Leave the unavailable notice in Inbox for a human if Meta never
+  // supplies the text. It cannot answer a collect-input step, match a
+  // keyword, or safely trigger the AI. Emit message.received only when
+  // the actual readable delivery arrives, not twice for the same ID.
+  if (isUnavailable) return
 
   // ============================================================
   // Flow runner dispatch.
