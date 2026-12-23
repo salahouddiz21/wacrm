@@ -326,6 +326,30 @@ function TriggerPanel({
               }
               t={t}
             />
+            <label className="mt-3 flex cursor-pointer items-start gap-2 text-sm">
+              <input
+                type="checkbox"
+                className="mt-0.5 h-4 w-4 shrink-0 accent-primary"
+                checked={state.trigger_config.once_per_contact === true}
+                onChange={(event) => {
+                  const checked = event.target.checked;
+                  setState((s) => ({
+                    ...s,
+                    trigger_config: {
+                      ...s.trigger_config,
+                      once_per_contact: checked,
+                    },
+                  }));
+                }}
+              />
+              <span>
+                Once per contact
+                <span className="text-muted-foreground mt-1 block text-xs">
+                  Do not restart this flow when a contact who has already
+                  started it sends another matching keyword.
+                </span>
+              </span>
+            </label>
           </div>
         )}
       </div>
